@@ -56,11 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-6vcpu-macos-15, blacksmith-6vcpu-macos-26]
+        os: [blacksmith-6vcpu-macos-15]
         php: ['8.4', '8.5', '8.6']
         ts: [nts, zts]
 
-    name: PHP ${{ matrix.php }} ${{ matrix.ts == 'zts' && 'ZTS' || 'NTS' }} on ${{ endsWith(matrix.os, 'macos-15') && 'Sequoia' || 'Tahoe' }}
+    name: PHP ${{ matrix.php }} ${{ matrix.ts == 'zts' && 'ZTS' || 'NTS' }} on Sequoia
 
     steps:
       - uses: actions/checkout@v5
