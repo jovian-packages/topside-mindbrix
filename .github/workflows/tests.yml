@@ -29,7 +29,7 @@ jobs:
           DEVELOPMENT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [[ -z "$DEVELOPMENT_BRANCH" || "$DEVELOPMENT_BRANCH" == main ]]; then
-            echo "No separate development branch. Running the matrix."
+            echo "No separate development branch. Running the job."
             exit 0
           fi
 
@@ -41,67 +41,40 @@ jobs:
               echo "reuse=true" >> "$GITHUB_OUTPUT"
               echo "Reusing [successful tests]($url) for \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
             else
-              echo "No successful development run for $GITHUB_SHA. Running the matrix."
+              echo "No successful development run for $GITHUB_SHA. Running the job."
             fi
           else
-            echo "::warning::Could not verify the development run. Running the matrix."
+            echo "::warning::Could not verify the development run. Running the job."
           fi
 
+  # One job, with every PHP inside it. The package is macOS only.
+  #
+  # Where it runs is a repository or organization variable holding a runner label:
+  #   RUNNER_MACOS_15
+  # Unset, it runs on Blacksmith. Pull requests always stay there. ext-appkit and ext-posi
+  # come from php-io-extensions/tap. The tap has no ext-mindbrix, so PIE builds that one.
   tests:
+    name: Sequoia
     needs: verify
-    # Branches, pull requests and manual runs skip verification and still run every cell.
+    # Branches, pull requests and manual runs skip verification and still run every PHP.
     if: ${{ !cancelled() && needs.verify.outputs.reuse != 'true' }}
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [blacksmith-6vcpu-macos-15]
-        php: ['8.4', '8.5', '8.6']
-        ts: [nts, zts]
-
-    name: PHP ${{ matrix.php }} ${{ matrix.ts == 'zts' && 'ZTS' || 'NTS' }} on Sequoia
-
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER_MACOS_15 || 'blacksmith-6vcpu-macos-15' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
-      - uses: shivammathur/setup-php@v2
+      # What the module is built from: the extension's latest release.
+      - name: Name the ext-mindbrix release
+        id: mindbrix
+        run: |
+          version="$(curl -fsSL --retry 4 https://repo.packagist.org/p2/php-io-extensions/mindbrix.json | jq -r '[.packages[][].version][0]')"
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore the modules PIE built from it
+        uses: actions/cache@v5
         with:
-          php-version: ${{ matrix.php }}
-          extensions: dom, curl, libxml, mbstring, zip
-          tools: composer
-          coverage: none
-        env:
-          phpts: ${{ matrix.ts == 'zts' && 'ts' || 'nts' }}
-          # the newest patch of the line, never a cached older build
-          update: true
+          path: ${{ runner.temp }}/cells/modules
+          key: modules-sequoia-mindbrix-${{ steps.mindbrix.outputs.version }}-${{ hashFiles('.github/scripts/cells.sh') }}
 
-      - name: Verify PHP version and thread safety
-        env:
-          PHP_SERIES: ${{ matrix.php }}
-          PHP_ZTS: ${{ matrix.ts == 'zts' && '1' || '0' }}
-        run: |
-          php -r 'if (PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION !== getenv("PHP_SERIES")) {
-              fwrite(STDERR, "Expected PHP ".getenv("PHP_SERIES").", got ".PHP_VERSION.PHP_EOL);
-              exit(1);
-            }
-            if ((int) PHP_ZTS !== (int) getenv("PHP_ZTS")) { fwrite(STDERR, "PHP ".PHP_VERSION." is ".(PHP_ZTS ? "ZTS" : "NTS").", the cell asked for the other".PHP_EOL); exit(1); }
-            echo "PHP ", PHP_VERSION, PHP_ZTS ? " ZTS" : " NTS", PHP_EOL;'
-
-      - name: Build ext-appkit, ext-mindbrix and ext-posi
-        run: |
-          # Homebrew's PHP 8.5 and 8.6 have their scan directory compiled in but not created.
-          scan_dir="$(php -r 'echo PHP_CONFIG_FILE_SCAN_DIR;')"
-          mkdir -p "$scan_dir"
-          for ext in appkit mindbrix posi; do
-            git clone --depth 1 --branch 0.12.x "https://github.com/php-io-extensions/$ext.git" "../ext-$ext"
-            (cd "../ext-$ext" && phpize && ./configure "--enable-$ext" && make -j"$(sysctl -n hw.ncpu)")
-            echo "extension=$(cd "../ext-$ext" && pwd)/modules/$ext.so" > "$scan_dir/30-$ext.ini"
-            php --ri "$ext" | head -3
-          done
-
-      - name: Install Composer dependencies
-        run: composer update --prefer-stable --no-interaction --no-progress
-
-      - name: Run the offscreen suite
-        run: php -d memory_limit=128M vendor/bin/pest --ci
+      - name: Run the offscreen suite on each PHP
+        run: bash .github/scripts/cells.sh "8.4:nts 8.4:zts 8.5:nts 8.5:zts 8.6:nts 8.6:zts"
