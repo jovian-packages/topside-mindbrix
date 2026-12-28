@@ -7,6 +7,8 @@ use Surface\Contracts\Drawing\PixelMemory;
 use Surface\Painting\Testing\WatchedScript;
 use Surface\Contracts\Drawing\SurfaceGeometry;
 use Surface\Contracts\Toolkits\UI\TextAlign;
+use Surface\Drawing\CommandBuffer;
+use Surface\Contracts\Drawing\Commands\Rect;
 use Surface\Contracts\Drawing\Commands\Source;
 use Surface\Contracts\Drawing\Commands\ColorStop;
 use Surface\Contracts\Drawing\Commands\FontSource;
@@ -157,4 +159,66 @@ it('opens the app\'s font in mindbrix, through core text as the app boots, befor
     Text::close();
 
     expect($loader->takeOffline())->toBeTrue();
+});
+
+it('cuts no letter at the edge of a part of the frame, so that a line is smoothed as in the whole frame', function () {
+    $app = makeMindbrixTextApp(new RecordingLog());
+    $bridge = new MindbrixPaintingBridge($app);
+    expect($bridge->bringOnline())->toBeTrue();
+
+    [$width, $height, $pitch] = [900, 320, 900 * 4];
+    $frames = [];
+
+    foreach (['whole', 'in-parts'] as $name) {
+        $address = posi_mem_alloc($pitch * $height);
+        $painter = $bridge->painter($name);
+        expect($painter->prepare(new SurfaceGeometry($width, $height), PixelFormat::ARGB8888, new PixelMemory($address, $pitch)))->toBeTrue();
+        $frames[$name] = [$painter, $address];
+    }
+
+    // The pixels of a frame from one row to before another.
+    $rows = fn(string $name, int $from, int $to): string => posi_mem_read($frames[$name][1], ($to - $from) * $pitch, $from * $pitch);
+
+    try {
+        // Letters 240 pixels high with long slanted strokes, on white.
+        $line = Text::line('WAVY', 'body', 240.0);
+        $scene = new CommandBuffer();
+        $scene->paint(0xFFFFFFFF);
+        $scene->glyphs($line, 20.0, 250.0, 0xFF203040);
+        $scene->finish();
+
+        $grey = new CommandBuffer();
+        $grey->paint(0xFF808080);
+
+        // Twelve rows through the middle of the letters changed: every stroke goes on above and below.
+        expect($line)->not->toBeNull()
+            ->and($line->advance())->toBeGreaterThan(500.0)
+            ->and($frames['whole'][0]->render($scene))->toBeTrue()
+            ->and($frames['in-parts'][0]->render($grey->finish()))->toBeTrue()
+            ->and($frames['in-parts'][0]->render($scene, new Rect(0.0, 150.0, 900.0, 12.0)))->toBeTrue();
+
+        $one = $rows('whole', 150, 162);
+        $other = $rows('in-parts', 150, 162);
+        $most = 0;
+
+        foreach (unpack('C*', $one ^ $other) as $at => $changed) {
+            if ($changed !== 0) {
+                $most = max($most, abs(ord($one[$at - 1]) - ord($other[$at - 1])));
+            }
+        }
+
+        // Ink is there, it is the same as in the whole frame to the level that counts as one colour, and
+        // above and below the changed rows nothing was painted.
+        expect(substr_count($one, "\x40\x30\x20\xFF"))->toBeGreaterThan(1000)
+            ->and($most)->toBeLessThanOrEqual(1)
+            ->and($rows('in-parts', 0, 150))->toBe(str_repeat("\x80\x80\x80\xFF", 900 * 150))
+            ->and($rows('in-parts', 162, 320))->toBe(str_repeat("\x80\x80\x80\xFF", 900 * 158));
+    } finally {
+        foreach ($frames as [$painter, $address]) {
+            $painter->release();
+            posi_mem_free($address);
+        }
+
+        expect($bridge->takeOffline())->toBeTrue();
+    }
 });

@@ -3,6 +3,7 @@
 namespace Jovian\Graphics\Mindbrix\Painting;
 
 use NSRect;
+use NSView;
 use RAPath;
 use CGImage;
 use RAPaint;
@@ -10,6 +11,7 @@ use WeakMap;
 use CGBitmapContext;
 use NSAttributedString;
 use Surface\Painting\Painter;
+use Surface\Drawing\PixelSurface;
 use Surface\Contracts\Fonts\SetParagraph;
 use Surface\Contracts\Painting\SecondTargetKind;
 use Surface\Painting\Concerns\TracksDrawingState;
@@ -17,6 +19,11 @@ use Surface\Painting\Concerns\PaintsThroughSecondTarget;
 use Surface\Contracts\Drawing\PixelFormat;
 use Surface\Contracts\Drawing\PixelMemory;
 use Surface\Contracts\Drawing\SurfaceGeometry;
+use Surface\Contracts\Drawing\DrawingSurface;
+use Surface\Contracts\Drawing\NativeHandleKind;
+use Surface\Contracts\Painting\PaintingStatus;
+use Surface\Contracts\Painting\Shading\PaintsSurface;
+use Surface\Contracts\Painting\StateMachines\PainterReady;
 use Surface\Contracts\Drawing\Commands\Rect;
 use Surface\Contracts\Drawing\Commands\Image;
 use Surface\Contracts\Drawing\Commands\Matrix;
@@ -34,8 +41,23 @@ use Surface\Contracts\Drawing\Commands\LinearGradient;
 use Surface\Contracts\Drawing\Commands\RadialGradient;
 
 /**
- * Paints through Mindbrix's Rasterizer, drawn by Core Graphics (the view's `useCG`), into the
- * target's memory.
+ * Paints through Mindbrix's Rasterizer. Prepared on a surface, the frame's list is shown by
+ * Rasterizer's own view in its Metal mode, placed in the view the surface hands over (RasterizerScreen).
+ * Rasterizer keeps no picture: it draws the whole of the list it is shown, so a frame on a surface
+ * is the whole picture, whatever is said to have changed, and repainted() answers the whole frame.
+ *
+ * Prepared in memory, the list is drawn by Core Graphics (the view's `useCG`) into the target's
+ * memory, and what follows is about that.
+ *
+ * Rasterizer's Core Graphics drawing costs by the pixels of the picture it is asked for, whatever is
+ * drawn in them. A frame with changed rectangles is therefore drawn as the parts FrameParts makes of
+ * them, each a picture of its own size, and a frame without any as one picture of the frame.
+ *
+ * Core Graphics smooths a slanted or curved edge by the whole of the shape it has before it, so a
+ * shape that a picture's edge cuts gets other edge pixels than the same shape drawn whole. While a
+ * frame is drawn in parts the painter therefore keeps the bounds of every draw that is not a plain
+ * rectangle, and FrameParts lets no part cut one. A rectangle with a colour or a gradient, and an
+ * image the size of the frame, are the same wherever they are cut.
  *
  * Rasterizer gives each draw a clip rectangle and one clip path, both applied in the frame's pixels
  * before the draw's own transform (`RasterizerCG.hpp`). The painter passes the clip rectangles'
@@ -55,7 +77,7 @@ use Surface\Contracts\Drawing\Commands\RadialGradient;
  * the text, and gives the draws Rasterizer added the run's colour, blend mode and clip path; a
  * gradient or pattern is masked by the glyphs instead.
  */
-class MindbrixPainter extends Painter
+class MindbrixPainter extends Painter implements PaintsSurface
 {
     use TracksDrawingState;
     use PaintsThroughSecondTarget;
@@ -64,8 +86,18 @@ class MindbrixPainter extends Painter
 
     private ?RasterizerTarget $root = null;
 
+    /** The surface the painter is prepared on, with Rasterizer's view in the surface's and the surface's generation then. */
+    private ?DrawingSurface $surface = null;
+
+    private ?RasterizerScreen $screen = null;
+
+    private int $generation = 0;
+
     /** @var list<Rect> */
     private array $frame_changed_pixels = [];
+
+    /** @var list<Rect> The bounds, in the frame's pixels, of the frame's draws that no part may cut. */
+    private array $frame_uncut = [];
 
     private bool $logged_focal_point = false;
 
@@ -126,6 +158,96 @@ class MindbrixPainter extends Painter
         return [PixelFormat::ARGB8888];
     }
 
+    public function surface(): ?DrawingSurface
+    {
+        return $this->surface;
+    }
+
+    /**
+     * Places Rasterizer's view in the view the surface hands over, or fits the one that is there
+     * already to it.
+     */
+    public function prepareOn(DrawingSurface $surface): bool
+    {
+        $geometry = $surface->geometry();
+        $handle = $surface->backing()?->handle;
+        $refusal = match (true) {
+            is_null($geometry) => 'it is not attached',
+            $surface instanceof PixelSurface => 'its host shows pixels it is handed',
+            is_null($handle) => 'its host gave no native handle',
+            $handle->kind !== NativeHandleKind::COCOA_VIEW => "Rasterizer shows frames with a view of its own, which goes in a Cocoa view, not in a {$handle->kind->name} handle",
+            default => $this->targetRefusal($geometry),
+        };
+
+        if (!is_null($refusal)) {
+            $this->bridge->logFailure("Painter [{$this->name}] was not prepared on a surface: {$refusal}.");
+
+            return false;
+        }
+
+        // The view that is in this host already stays there: freeTarget() takes out one that is in another.
+        $screen = $this->screen?->isIn($handle->address) ? $this->screen : null;
+
+        if (!is_null($screen)) {
+            $this->screen = null;
+        }
+
+        if ($this->status() !== PaintingStatus::UNPREPARED) {
+            $this->freeTarget();
+        }
+
+        $this->screen = $screen ?? new RasterizerScreen(NSView::fromPointer($handle->address));
+        $this->screen->fit($geometry->scale);
+        $this->surface = $surface;
+        $this->generation = $surface->generation();
+        $this->given_memory = null;
+        $this->last_buffer = null;
+        $this->repainted = [];
+        $this->state = new PainterReady($geometry, null);
+
+        return true;
+    }
+
+    /**
+     * Memory asked of a painter that is on a surface: it leaves the surface first.
+     */
+    public function prepare(
+        SurfaceGeometry $geometry,
+        PixelFormat $format = PixelFormat::ARGB8888,
+        ?PixelMemory $into = null,
+    ): bool {
+        if (!is_null($this->surface) && is_null($this->prepareRefusal($geometry, $format, $into))) {
+            $this->release();
+        }
+
+        return parent::prepare($geometry, $format, $into);
+    }
+
+    /**
+     * Starts a frame. On a surface whose geometry or backing changed since the painter was prepared on
+     * it, Rasterizer's view is fitted to it first.
+     */
+    public function begin(Rect ...$changed): bool
+    {
+        $surface = $this->surface;
+        $moved = !is_null($surface) && ($this->status() === PaintingStatus::READY)
+            && ($surface->generation() !== $this->generation);
+
+        if ($moved && !$this->prepareOn($surface)) {
+            return false;
+        }
+
+        return parent::begin(...$changed);
+    }
+
+    /**
+     * On a surface Rasterizer draws the whole of the list: the whole frame is repainted.
+     */
+    protected function resolveRepainted(SurfaceGeometry $geometry, array $changed_pixels): array
+    {
+        return is_null($this->surface) ? $changed_pixels : [$this->frameRect()];
+    }
+
     protected function allocateTarget(SurfaceGeometry $geometry, ?PixelMemory $into): ?PixelMemory
     {
         $pitch = !is_null($into) ? $into->pitch : ($geometry->width * 4);
@@ -155,6 +277,9 @@ class MindbrixPainter extends Painter
     protected function freeTarget(): void
     {
         $this->resetSecondTargets();
+        $this->screen?->remove();
+        $this->screen = null;
+        $this->surface = null;
         $this->ctx = null;
         $this->root = null;
     }
@@ -164,23 +289,38 @@ class MindbrixPainter extends Painter
         $this->resetSecondTargets();
         $this->resetDrawingState($base);
         $this->root = $this->api()->newTarget($this->geometry()->height);
-        $this->frame_changed_pixels = $changed_pixels;
+        $this->frame_changed_pixels = is_null($this->surface) ? $changed_pixels : [];
+        $this->frame_uncut = [];
 
         return true;
     }
 
+    /**
+     * Has Rasterizer draw what changed, a part of the frame at a time, and copies each part into the
+     * target's memory. A frame that changed all over is one part. On a surface the frame's list is
+     * shown by Rasterizer's view instead.
+     */
     protected function endFrame(): bool
     {
         $this->finishSecondTargets();
         $api = $this->api();
-        $geometry = $this->geometry();
-        $image = $api->renderTarget($geometry->width, $geometry->height, $this->root);
+        $height = $this->geometry()->height;
 
-        if (is_null($image)) {
-            return false;
+        if (!is_null($this->screen)) {
+            $this->screen->show($api->listOf($this->root, $height, $this->geometry()->scale));
+
+            return true;
         }
 
-        $api->drawCGImageIntoContext($this->ctx, $image, $geometry->width, $geometry->height, $this->frame_changed_pixels);
+        foreach (FrameParts::of($this->frame_changed_pixels, $this->frameRect(), $this->frame_uncut) as $part) {
+            $image = $api->renderPart($this->root, $part);
+
+            if (is_null($image)) {
+                return false;
+            }
+
+            $api->drawCGImageIntoContext($this->ctx, $image, $part, $height, $this->frame_changed_pixels);
+        }
 
         return true;
     }
@@ -314,7 +454,7 @@ class MindbrixPainter extends Painter
 
         if (is_int($source)) {
             $path = $api->rectPath(0.0, 0.0, (float) $geometry->width, (float) $geometry->height);
-            $this->emit($path, Matrix::identity(), $api->solidPaint($source), 0.0, false, StrokeCap::BUTT, StrokeJoin::MITER, $blend);
+            $this->emit($path, Matrix::identity(), $api->solidPaint($source), 0.0, false, StrokeCap::BUTT, StrokeJoin::MITER, $blend, true);
 
             return;
         }
@@ -322,7 +462,7 @@ class MindbrixPainter extends Painter
         $cover = $this->coverPath();
 
         if (!is_null($cover)) {
-            $this->emit($cover, $this->currentTransform(), $this->toPaint($source), 0.0, false, StrokeCap::BUTT, StrokeJoin::MITER, $blend);
+            $this->emit($cover, $this->currentTransform(), $this->toPaint($source), 0.0, false, StrokeCap::BUTT, StrokeJoin::MITER, $blend, true);
         }
     }
 
@@ -334,7 +474,7 @@ class MindbrixPainter extends Painter
         mixed $source,
         BlendMode $blend,
     ): void {
-        $this->fillWith($this->rectangle($x, $y, $width, $height), $this->currentTransform(), $source, FillRule::NON_ZERO, $blend);
+        $this->fillWith($this->rectangle($x, $y, $width, $height), $this->currentTransform(), $source, FillRule::NON_ZERO, $blend, true);
     }
 
     protected function drawFill(mixed $path, mixed $source, FillRule $rule, BlendMode $blend): void
@@ -644,7 +784,10 @@ class MindbrixPainter extends Painter
         return $path;
     }
 
-    private function fillWith(RasterizerPath $path, Matrix $ctm, mixed $source, FillRule $rule, BlendMode $blend): void
+    /**
+     * @param bool $is_rectangle whether the path is a rectangle in its own space
+     */
+    private function fillWith(RasterizerPath $path, Matrix $ctm, mixed $source, FillRule $rule, BlendMode $blend, bool $is_rectangle = false): void
     {
         if ($source instanceof ImagePattern) {
             $shape = ['kind' => 'fill', 'path' => $path->cgPath($this->api()), 'even_odd' => $rule === FillRule::EVEN_ODD];
@@ -653,11 +796,15 @@ class MindbrixPainter extends Painter
             return;
         }
 
-        $this->emit($path->path, $ctm, $this->toPaint($source), 0.0, $rule === FillRule::EVEN_ODD, StrokeCap::BUTT, StrokeJoin::MITER, $blend);
+        $this->emit($path->path, $ctm, $this->toPaint($source), 0.0, $rule === FillRule::EVEN_ODD, StrokeCap::BUTT, StrokeJoin::MITER, $blend, $is_rectangle);
     }
 
     /**
      * Adds a draw to the active target under the current clips, or nothing when they leave nothing.
+     *
+     * @param bool $cuts_cleanly whether the path is a rectangle in its own space with a paint that
+     *                           is the same wherever the rectangle is cut: a colour, a gradient, or
+     *                           an image the size of the frame
      */
     private function emit(
         RAPath $path,
@@ -668,6 +815,7 @@ class MindbrixPainter extends Painter
         StrokeCap $cap,
         StrokeJoin $join,
         BlendMode $blend,
+        bool $cuts_cleanly = false,
     ): void {
         $clips = $this->clips();
 
@@ -690,6 +838,12 @@ class MindbrixPainter extends Painter
             $clip_even_odd,
             $blend,
         );
+
+        // Rasterizer knows a path's bounds once the path is in a draw. Turned, sheared or behind a clip
+        // path, a rectangle has slanted edges too.
+        if ($this->drawsInParts() && !($cuts_cleanly && is_null($clip_path) && $ctm->xy == 0.0 && $ctm->yx == 0.0)) {
+            $this->keepUncut($this->api()->boundsOf($path, $ctm, $width));
+        }
     }
 
     /**
@@ -710,7 +864,40 @@ class MindbrixPainter extends Painter
         $api = $this->api();
         $scene = $this->activeTarget()->scene;
         [$first, $count] = $api->addText($scene, $string, $box, $ctm, $clip_rect);
-        $api->paintDraws($scene, $first, $count, $api->solidPaint($argb), $blend, $clip_path, $clip_even_odd);
+        $this->keepUncut($api->paintDraws($scene, $first, $count, $api->solidPaint($argb), $blend, $clip_path, $clip_even_odd, $this->drawsInParts()));
+    }
+
+    /**
+     * Whether the draw being added goes into a picture of a part of the frame: the frame has changed
+     * rectangles, and the draw goes into the frame itself. A layer and a clip path's target are
+     * drawn whole, as pictures of the frame's size.
+     */
+    private function drawsInParts(): bool
+    {
+        return !empty($this->frame_changed_pixels) && $this->activeTarget() === $this->root;
+    }
+
+    /**
+     * Keeps the bounds of a draw that no part of the frame may cut, as much of them as the clip
+     * rectangles and the frame leave.
+     *
+     * @param Rect|null $bounds in the frame's pixels; null for a draw that draws nothing
+     */
+    private function keepUncut(?Rect $bounds): void
+    {
+        if (is_null($bounds) || !$this->drawsInParts()) {
+            return;
+        }
+
+        $clip = $this->currentClipBounds($this->geometry());
+        $x0 = max($bounds->x, $clip->x);
+        $y0 = max($bounds->y, $clip->y);
+        $x1 = min($bounds->x + $bounds->width, $clip->x + $clip->width);
+        $y1 = min($bounds->y + $bounds->height, $clip->y + $clip->height);
+
+        if ($x1 > $x0 && $y1 > $y0) {
+            $this->frame_uncut[] = new Rect($x0, $y0, $x1 - $x0, $y1 - $y0);
+        }
     }
 
     /**
@@ -791,6 +978,7 @@ class MindbrixPainter extends Painter
             StrokeCap::BUTT,
             StrokeJoin::MITER,
             $blend,
+            true,
         );
     }
 

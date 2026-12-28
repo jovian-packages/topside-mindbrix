@@ -54,13 +54,17 @@ use Surface\Contracts\Drawing\Commands\ImageFilter;
  * fields and Apple objects by address, so this class unpacks appkit's rects and transforms into
  * floats and hands over `pointer()`, holding the appkit object for the length of the call.
  *
- * Every image this class makes is the size of the frame, in the frame's pixels, and reads the right
- * way up when Core Graphics draws it into a frame-sized rectangle with no transform: Rasterizer's
- * list output, a pattern, a masked source and a composite alike.
+ * Every image this class makes is in the frame's pixels, and reads the right way up when Core
+ * Graphics draws it into a rectangle of its own size with no transform: Rasterizer's list output, a
+ * pattern, a masked source and a composite alike. All are the size of the frame but the output of
+ * renderPart(), which is the size of the part it was asked for.
  */
 class MindbrixPaintingAPI extends PaintingAPI
 {
     private ?CGColorSpace $srgb = null;
+
+    /** The one view every list is drawn with, kept from one drawing to the next. */
+    private ?RasterizerView $view = null;
 
     public function available(): bool
     {
@@ -103,13 +107,20 @@ class MindbrixPaintingAPI extends PaintingAPI
         return CGBitmapContext::create($address, $width, $height, 8, $pitch, $this->colorSpace(), $info);
     }
 
-    public function createView(int $width, int $height): RasterizerView
+    /**
+     * The view Rasterizer draws a list with, at a size in pixels. Making a view costs as much as
+     * drawing a small picture, so one is kept and given its size for each drawing. A view's layer is
+     * drawn once: `setUseCG:` gives the view a fresh one of its size, marked to be drawn.
+     */
+    public function viewOf(int $width, int $height): RasterizerView
     {
-        $view = RasterizerView::initWithFrame(0.0, 0.0, (float) $width, (float) $height);
-        $view->setUseCG(true);
-        $this->asView($view)->layer()->setContentsScale(1.0);
+        $frame = [0.0, 0.0, (float) $width, (float) $height];
+        $this->view ??= RasterizerView::initWithFrame(...$frame);
+        $this->asView($this->view)->setFrame(new NSRect(...$frame));
+        $this->view->setUseCG(true);
+        $this->asView($this->view)->layer()->setContentsScale(1.0);
 
-        return $view;
+        return $this->view;
     }
 
     /**
@@ -132,16 +143,51 @@ class MindbrixPaintingAPI extends PaintingAPI
     }
 
     /**
-     * Closes the target's open scene into its list and renders the list.
+     * Closes the target's open scene into its list and renders the part of the list inside a
+     * rectangle of the frame's pixels, as an image of that rectangle's size. The list's transform is
+     * left as the part's: the frame's pixels, y down, to the part's own space, y up, with its lower
+     * left corner at the origin. For the whole frame that is flip().
+     *
+     * @param Rect $part in whole pixels
      */
-    public function renderTarget(int $width, int $height, RasterizerTarget $target): ?CGImage
+    public function renderPart(RasterizerTarget $target, Rect $part): ?CGImage
+    {
+        $target->list->setCtm(...$this->transformFields(
+            new Matrix(1.0, 0.0, 0.0, -1.0, 0.0 - $part->x, $part->y + $part->height),
+        ));
+
+        return $this->renderTarget((int) $part->width, (int) $part->height, $target);
+    }
+
+    /**
+     * Closes the target's open scene into its list, for Rasterizer's view on a surface to show. The
+     * list's transform is left as the view's: the frame's pixels, y down, to the view's points, y up.
+     * Rasterizer multiplies by the view's pixels per point itself.
+     */
+    public function listOf(RasterizerTarget $target, int $height, float $scale): RASceneList
+    {
+        $this->close($target);
+        $target->list->setCtm(1.0 / $scale, 0.0, 0.0, -1.0 / $scale, 0.0, $height / $scale);
+
+        return $target->list;
+    }
+
+    private function close(RasterizerTarget $target): void
     {
         if ($target->scene->count() > 0) {
             $target->list->addScene($target->scene);
             $target->scene = RAScene::init();
         }
+    }
 
-        $view = $this->createView($width, $height);
+    /**
+     * Closes the target's open scene into its list and renders the list.
+     */
+    public function renderTarget(int $width, int $height, RasterizerTarget $target): ?CGImage
+    {
+        $this->close($target);
+
+        $view = $this->viewOf($width, $height);
         $list = $target->list;
         $delegate = new ObjCDelegate('RASceneListDelegate');
         $delegate->on('shouldRedrawAtTime:scale:width:height:', static fn(): bool => true);
@@ -153,6 +199,9 @@ class MindbrixPaintingAPI extends PaintingAPI
         $ns_view->displayIfNeeded();
         $contents = $ns_view->layer()->contents();
         $view->setListDelegate(0);
+
+        // The view is kept, and is not to keep a picture of the frame's size with it.
+        $ns_view->layer()->setContents(null);
 
         return $contents instanceof CGImage ? $contents : null;
     }
@@ -479,6 +528,10 @@ class MindbrixPaintingAPI extends PaintingAPI
      * Gives the scene's draws from $first, $count of them, the paint, blend mode and clip path:
      * Rasterizer takes a run's colour only from its attributed string, and gives its glyphs normal
      * blending and no clip path.
+     *
+     * @param bool $measure whether the bounds of those draws are wanted
+     * @return Rect|null the bounds of all of them in the frame's pixels, when they were wanted and
+     *                   the draws draw anything
      */
     public function paintDraws(
         RAScene $scene,
@@ -488,32 +541,96 @@ class MindbrixPaintingAPI extends PaintingAPI
         BlendMode $blend,
         ?RAPath $clip_path,
         bool $clip_even_odd,
-    ): void {
+        bool $measure = false,
+    ): ?Rect {
         $mode = $this->blendMode($blend);
+        [$x0, $y0, $x1, $y1] = [INF, INF, -INF, -INF];
         $scene->updateDrawsInRangeUsingBlock(
             $first,
             $count,
-            static function (int $index, RADraw $draw) use ($paint, $mode, $clip_path, $clip_even_odd): bool {
+            static function (int $index, RADraw $draw) use ($paint, $mode, $clip_path, $clip_even_odd, $measure, &$x0, &$y0, &$x1, &$y1): bool {
                 $draw->setColor($paint);
                 $draw->setBlendMode($mode);
                 $draw->setClipPath($clip_path);
                 $draw->setClipEvenOdd($clip_even_odd);
 
+                if ($measure) {
+                    // There is a draw for every letter, so the corners are taken through its transform
+                    // here, with nothing made for each.
+                    [$x, $y, $w, $h] = $draw->path()->bounds();
+
+                    if (is_finite($w) && is_finite($h)) {
+                        [$a, $b, $c, $d, $tx, $ty] = $draw->ctm();
+                        $ax = $a * $x + $tx;
+                        $bx = $a * ($x + $w) + $tx;
+                        $cx = $c * $y;
+                        $dx = $c * ($y + $h);
+                        $ay = $d * $y + $ty;
+                        $by = $d * ($y + $h) + $ty;
+                        $cy = $b * $x;
+                        $dy = $b * ($x + $w);
+                        $x0 = min($x0, min($ax, $bx) + min($cx, $dx));
+                        $x1 = max($x1, max($ax, $bx) + max($cx, $dx));
+                        $y0 = min($y0, min($ay, $by) + min($cy, $dy));
+                        $y1 = max($y1, max($ay, $by) + max($cy, $dy));
+                    }
+                }
+
                 return true;
             },
+        );
+
+        return $x1 > $x0 && $y1 > $y0 ? new Rect($x0, $y0, $x1 - $x0, $y1 - $y0) : null;
+    }
+
+    /**
+     * The bounds of a path under a transform to the frame's pixels, with what a stroke adds around
+     * it. Rasterizer works a path's bounds out when the path is put in a draw, so this is asked of a
+     * path that is in one. Null for a path that holds nothing.
+     *
+     * @param float $width as a draw's: 0 fills, above 0 strokes that wide in the path's own space,
+     *                     below 0 that wide in pixels
+     */
+    public function boundsOf(RAPath $path, Matrix $ctm, float $width): ?Rect
+    {
+        [$x, $y, $w, $h] = $path->bounds();
+
+        if (!is_finite($x) || !is_finite($y) || !is_finite($w) || !is_finite($h)) {
+            return null;
+        }
+
+        $xs = [];
+        $ys = [];
+
+        foreach ([[$x, $y], [$x + $w, $y], [$x, $y + $h], [$x + $w, $y + $h]] as [$px, $py]) {
+            $xs[] = $ctm->xx * $px + $ctm->xy * $py + $ctm->x0;
+            $ys[] = $ctm->yx * $px + $ctm->yy * $py + $ctm->y0;
+        }
+
+        // A stroke reaches half its width beyond the path, and a mitred corner up to ten times that.
+        $scale = max(abs($ctm->xx) + abs($ctm->xy), abs($ctm->yx) + abs($ctm->yy));
+        $spread = $width == 0.0 ? 0.0 : 5.0 * ($width > 0.0 ? $width * $scale : 0.0 - $width) + 1.0;
+
+        return new Rect(
+            min($xs) - $spread,
+            min($ys) - $spread,
+            max($xs) - min($xs) + 2.0 * $spread,
+            max($ys) - min($ys) + 2.0 * $spread,
         );
     }
 
     /**
-     * Copies the frame's image into the target memory, only inside the changed rectangles when there
-     * are any.
+     * Copies the image of a part of the frame into the target memory where the part is, only inside
+     * the changed rectangles when there are any. What a part holds outside them was not drawn.
      *
+     * @param Rect $part the part the image is of, in whole pixels, y down
+     * @param int $height the frame's
      * @param list<Rect> $changed_pixels
      */
     public function drawCGImageIntoContext(
         CGBitmapContext $ctx,
         CGImage $image,
-        int $width,
+        Rect $part,
         int $height,
         array $changed_pixels,
     ): void {
@@ -531,7 +648,7 @@ class MindbrixPaintingAPI extends PaintingAPI
         }
 
         $ctx->setBlendMode(CGBlendMode::COPY);
-        $ctx->drawImage(new NSRect(0.0, 0.0, (float) $width, (float) $height), $image);
+        $ctx->drawImage(new NSRect($part->x, (float) $height - $part->y - $part->height, $part->width, $part->height), $image);
         $ctx->flush();
         $ctx->restoreGState();
     }
