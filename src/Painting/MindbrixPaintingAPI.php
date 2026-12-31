@@ -27,6 +27,7 @@ use RAJoinStyle;
 use NSView;
 use NSObject;
 use RASceneList;
+use CATransaction;
 use CGBlendMode;
 use CGColorSpace;
 use ObjCDelegate;
@@ -187,21 +188,29 @@ class MindbrixPaintingAPI extends PaintingAPI
     {
         $this->close($target);
 
-        $view = $this->viewOf($width, $height);
         $list = $target->list;
         $delegate = new ObjCDelegate('RASceneListDelegate');
         $delegate->on('shouldRedrawAtTime:scale:width:height:', static fn(): bool => true);
         $delegate->on('getListAtTime:scale:width:height:', static fn(): NSObject => NSObject::fromPointer($list->pointer()));
 
-        $view->setListDelegate($delegate->pointer());
-        $ns_view = $this->asView($view);
-        $ns_view->setNeedsDisplay(true);
-        $ns_view->displayIfNeeded();
-        $contents = $ns_view->layer()->contents();
-        $view->setListDelegate(0);
+        // Core Animation holds every layer a transaction touched until it is committed. A run loop commits
+        // the one it opens by itself; a painting process has no run loop, so each drawing commits its own.
+        CATransaction::begin();
 
-        // The view is kept, and is not to keep a picture of the frame's size with it.
-        $ns_view->layer()->setContents(null);
+        try {
+            $view = $this->viewOf($width, $height);
+            $view->setListDelegate($delegate->pointer());
+            $ns_view = $this->asView($view);
+            $ns_view->setNeedsDisplay(true);
+            $ns_view->displayIfNeeded();
+            $contents = $ns_view->layer()->contents();
+            $view->setListDelegate(0);
+
+            // The view is kept, and is not to keep a picture of the frame's size with it.
+            $ns_view->layer()->setContents(null);
+        } finally {
+            CATransaction::commit();
+        }
 
         return $contents instanceof CGImage ? $contents : null;
     }

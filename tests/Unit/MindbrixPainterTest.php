@@ -34,6 +34,14 @@ it('paints every shared scene through the process route', function () {
         ->and($run['result'])->toBe(['failures' => []], $run['output']);
 });
 
+it('leaves no layers behind when it draws with no run loop', function () {
+    $run = WatchedScript::run(dirname(__DIR__).'/Fixtures/layers-left.php', deadline: 60.0);
+
+    expect($run['result'])->not->toBeNull($run['output'])
+        ->and($run['result']['few'])->toBeGreaterThan(0)
+        ->and($run['result']['many'])->toBe($run['result']['few']);
+});
+
 it('allocates its own memory, reports status and geometry, and handles refusals cleanly', function () {
     $app = makeMindbrixApp();
     $bridge = new MindbrixPaintingBridge($app);

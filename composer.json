@@ -1,7 +1,7 @@
 {
     "name": "jovian/topside-mindbrix",
     "description": "Mindbrix Rasterizer Graphics Engine integration for Venusian Topside (A VenusianPHP Framework)",
-    "version": "0.12.1",
+    "version": "0.12.2",
     "type": "library",
     "keywords": [
         "framework",
